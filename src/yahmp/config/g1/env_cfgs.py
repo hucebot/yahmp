@@ -1,15 +1,15 @@
 """Unitree G1 YAHMP environment configurations."""
 
 import math
-import re
+from dataclasses import dataclass
 from pathlib import Path
 
-from mjlab.actuator import BuiltinPositionActuatorCfg, DelayedActuatorCfg
+from mjlab.actuator import ActuatorCfg, DelayedActuatorCfg
 from mjlab.asset_zoo.robots import G1_ACTION_SCALE, get_g1_robot_cfg
 from mjlab.asset_zoo.robots.unitree_g1.g1_constants import (
   FULL_COLLISION_WITHOUT_SELF,
 )
-from mjlab.entity import EntityArticulationInfoCfg
+from mjlab.entity import Entity, EntityArticulationInfoCfg, EntityCfg
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.envs.mdp.actions import JointPositionActionCfg
 from mjlab.managers.event_manager import EventTermCfg
@@ -162,7 +162,7 @@ STIFFER_FIXED_SCALE_DAMPING = (
 
 
 def _make_g1_delayed_actuators(
-  base_actuators: tuple[DelayedActuatorCfg, ...],
+  base_actuators: tuple[ActuatorCfg, ...],
 ) -> tuple[DelayedActuatorCfg, ...]:
   return tuple(
     DelayedActuatorCfg(
@@ -176,37 +176,20 @@ def _make_g1_delayed_actuators(
   )
 
 
-def _base_actuator_for_joint(
-  joint_name: str,
-  base_actuators: tuple[BuiltinPositionActuatorCfg, ...],
-) -> BuiltinPositionActuatorCfg:
-  for actuator_cfg in base_actuators:
-    if any(re.fullmatch(expr, joint_name) for expr in actuator_cfg.target_names_expr):
-      return actuator_cfg
-  raise ValueError(f"No Unitree G1 base actuator config matches joint `{joint_name}`.")
+@dataclass(kw_only=True)
+class _StifferFixedScaleG1Cfg(EntityCfg):
+  joint_pd_gains: dict[str, tuple[float, float]]
 
-
-def _make_stiffer_fixed_scale_actuators(
-  base_actuators: tuple[BuiltinPositionActuatorCfg, ...],
-) -> tuple[BuiltinPositionActuatorCfg, ...]:
-  return tuple(
-    BuiltinPositionActuatorCfg(
-      target_names_expr=(joint_name,),
-      transmission_type=base_cfg.transmission_type,
-      armature=base_cfg.armature,
-      frictionloss=base_cfg.frictionloss,
-      stiffness=stiffness,
-      damping=damping,
-      effort_limit=stiffness,
-    )
-    for joint_name, stiffness, damping in zip(
-      G1_FIXED_SCALE_JOINT_NAMES,
-      STIFFER_FIXED_SCALE_STIFFNESS,
-      STIFFER_FIXED_SCALE_DAMPING,
-      strict=True,
-    )
-    for base_cfg in (_base_actuator_for_joint(joint_name, base_actuators),)
-  )
+  def build(self) -> Entity:
+    robot = super().build()
+    # Edit the position gains in place to preserve the G1 actuator order and
+    # the delayed actuator groups, each of which owns a shared delay buffer.
+    for joint_name, (stiffness, damping) in self.joint_pd_gains.items():
+      actuator = robot.spec.actuator(joint_name)
+      actuator.gainprm[0] = stiffness
+      actuator.biasprm[1] = -stiffness
+      actuator.biasprm[2] = -damping
+    return robot
 
 
 def _apply_unitree_g1_overrides(
@@ -217,17 +200,25 @@ def _apply_unitree_g1_overrides(
   """Apply Unitree G1 robot/sensor/DR overrides to a YAHMP task template."""
 
   robot_cfg = get_g1_robot_cfg()
+  if control_profile == "stiffer-fixed-scale":
+    robot_cfg = _StifferFixedScaleG1Cfg(
+      **vars(robot_cfg),
+      joint_pd_gains={
+        joint_name: (stiffness, damping)
+        for joint_name, stiffness, damping in zip(
+          G1_FIXED_SCALE_JOINT_NAMES,
+          STIFFER_FIXED_SCALE_STIFFNESS,
+          STIFFER_FIXED_SCALE_DAMPING,
+          strict=True,
+        )
+      },
+    )
+  elif control_profile != "yahmp":
+    raise ValueError(f"Unsupported Unitree G1 control profile: {control_profile}")
   robot_cfg.collisions = (FULL_COLLISION_WITHOUT_SELF,)
   assert robot_cfg.articulation is not None
-  base_actuators = robot_cfg.articulation.actuators
-  if control_profile == "yahmp":
-    actuators = base_actuators
-  elif control_profile == "stiffer-fixed-scale":
-    actuators = _make_stiffer_fixed_scale_actuators(base_actuators)
-  else:
-    raise ValueError(f"Unsupported Unitree G1 control profile: {control_profile}")
   robot_cfg.articulation = EntityArticulationInfoCfg(
-    actuators=_make_g1_delayed_actuators(actuators),
+    actuators=_make_g1_delayed_actuators(robot_cfg.articulation.actuators),
     soft_joint_pos_limit_factor=robot_cfg.articulation.soft_joint_pos_limit_factor,
   )
   cfg.scene.entities = {"robot": robot_cfg}
